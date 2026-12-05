@@ -180,9 +180,12 @@ class Reader:
         self.web = web
 
     async def read(self, url: str) -> Page:
+        from .discord_links import message_target
         from .platforms import FETCH_ERRORS, preview, read_platform
 
         url = checked_url(url)
+        if message_target(url):
+            raise ReadError("Discord 訊息連結必須透過原頻道讀取，不能使用公開網站預覽")
         if re.search(r"\.(?:jpe?g|png|gif|webp)$", urlsplit(url).path, re.I):
             # Keep signed queries intact; describe() downloads and validates the image.
             return Page(url, title="圖片連結", images=[url])

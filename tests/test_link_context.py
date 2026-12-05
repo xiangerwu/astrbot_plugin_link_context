@@ -656,9 +656,92 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(plugin.queue.join(), 3)
 
                 # Timeout stops waiting, but leaves the background job running.
+                # A reply-to-bot wake has no At component, but must still wait.
+                reply = types.SimpleNamespace(**vars(event))
+                reply.message_str = "https://discord.com/channels/11/111/33"
+                reply.is_at_or_wake_command = True
+                reply.message_obj = types.SimpleNamespace(raw_message=object())
+                started.clear()
+                release.clear()
+
+                async def delayed_discord(url, incoming):
+                    self.assertIs(incoming, reply)
+                    started.set()
+                    await release.wait()
+                    return fetch.Page(url, text="本輪附件專屬內容")
+
+                old_history = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": "old.png"}}
+                        ],
+                    }
+                ]
+                reply_req = types.SimpleNamespace(
+                    system_prompt="persona",
+                    extra_user_content_parts=[],
+                    contexts=old_history,
+                    image_urls=["wrong-quoted-image.png"],
+                )
+                # Replace the previously cached Discord website preview on re-share.
+                plugin.store.put(
+                    reply.unified_msg_origin,
+                    reply.message_str,
+                    "Alice",
+                    "ready",
+                    "Discord 官網宣傳圖",
+                )
+                with patch.object(main, "read_message", side_effect=delayed_discord):
+                    await plugin.observe(reply)
+                    await asyncio.wait_for(started.wait(), 3)
+                    waiter = asyncio.create_task(plugin.inject(reply, reply_req))
+                    await asyncio.sleep(0.02)
+                    self.assertFalse(waiter.done())
+                    release.set()
+                    await asyncio.wait_for(waiter, 3)
+                    await asyncio.wait_for(plugin.queue.join(), 3)
+                self.assertIn(
+                    "本輪附件專屬內容", reply_req.extra_user_content_parts[0].text
+                )
+                self.assertNotIn(
+                    "等到的新內容", reply_req.extra_user_content_parts[0].text
+                )
+                self.assertNotIn(
+                    "官網宣傳圖", reply_req.extra_user_content_parts[0].text
+                )
+                self.assertNotIn("image_url", str(reply_req.contexts))
+                self.assertIn("image_url", str(old_history))
+                self.assertEqual(reply_req.image_urls, [])
+                self.assertIn(
+                    "不能", await plugin.read_link_context(reply, event.message_str)
+                )
+
+                # Tool calls wait too, and share the turn deadline rather than adding 15s.
+                tool_event = types.SimpleNamespace(**vars(event))
+                tool_event.message_str = "https://example.com/tool-pending"
+                started.clear()
+                release.clear()
+                with patch.object(plugin.reader, "read", side_effect=delayed_read):
+                    await plugin.observe(tool_event)
+                    await asyncio.wait_for(started.wait(), 3)
+                    tool_task = asyncio.create_task(
+                        plugin.read_link_context(tool_event, tool_event.message_str)
+                    )
+                    await asyncio.sleep(0.02)
+                    self.assertFalse(tool_task.done())
+                    release.set()
+                    self.assertEqual(
+                        json.loads(await asyncio.wait_for(tool_task, 3))["state"],
+                        "ready",
+                    )
+                    await asyncio.wait_for(plugin.queue.join(), 3)
+
+                # Timeout stops waiting, but leaves the background job running.
                 started.clear()
                 release.clear()
                 mention.message_str = "https://example.com/slow"
+                del mention._link_context_deadline
                 with patch.object(plugin.reader, "read", side_effect=delayed_read):
                     await plugin.observe(mention)
                     await asyncio.wait_for(started.wait(), 3)

@@ -13,6 +13,7 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import TextPart
 
 from .core.fetch import Reader, Web, links_in
+from .core.discord_links import message_target, read_message
 from .core.media import Understanding, safe_failure
 from .core.store import Store
 
@@ -44,6 +45,7 @@ class LinkContextPlugin(Star):
         self.queue = asyncio.Queue(maxsize=32)
         self.worker = None
         self.web = None
+        self.discord_events = {}
 
     async def initialize(self):
         cookie = self.config.get("threads_cookie", "")
@@ -91,6 +93,8 @@ class LinkContextPlugin(Star):
                     "正在重新讀取；舊內容已被取代，目前尚無新結果。",
                 )
                 self.queue.put_nowait((scope, url))
+                if message_target(url):
+                    self.discord_events[scope, url] = event
                 message = "已排入重新讀取；圖片會再次呼叫模型。完成後可在此聊天詢問，無自動完成通知。"
         except sqlite3.Error:
             message = "閱讀記錄資料庫暫時不可用，本次沒有排入重新讀取。"
@@ -108,7 +112,9 @@ class LinkContextPlugin(Star):
         try:
             self.store.prune(self.config["retention_hours"])
             for url in urls:
-                if self.store.has(scope, url, self.config["retention_hours"]):
+                if self.store.has(scope, url, self.config["retention_hours"]) and (
+                    not message_target(url) or self.store.state(scope, url) == "pending"
+                ):
                     continue
                 if self.queue.full():
                     self.store.put(
@@ -127,6 +133,8 @@ class LinkContextPlugin(Star):
                     "正在背景讀取，尚未完成；目前不能聲稱知道連結內容。",
                 )
                 self.queue.put_nowait((scope, url))
+                if message_target(url):
+                    self.discord_events[scope, url] = event
         except sqlite3.Error as exc:
             logger.warning(
                 "[link_context] 無法保存待讀連結（%s）；本次未排入的連結可稍後重貼",
@@ -140,7 +148,12 @@ class LinkContextPlugin(Star):
             state, content = "interrupted", "插件重載中斷本次讀取；未取得完整內容。"
             try:
                 work = Path(tempfile.mkdtemp(prefix="read-", dir=self.data_dir))
-                page = await self.reader.read(url)
+                if message_target(url):
+                    page = await read_message(
+                        url, self.discord_events.pop((scope, url), None)
+                    )
+                else:
+                    page = await self.reader.read(url)
                 content = await self.understanding.describe(page, scope, work)
                 state = "ready"
             except asyncio.CancelledError:
@@ -177,25 +190,22 @@ class LinkContextPlugin(Star):
 
     @filter.on_llm_request()
     async def inject(self, event: AstrMessageEvent, req: ProviderRequest):
+        urls = links_in(event.message_str)
+        event._link_context_current_images = bool(getattr(req, "image_urls", []))
+        if any(message_target(url) for url in urls):
+            # Reply-enrichment may contain the quoted bot's image, not this permalink.
+            req.image_urls = []
         try:
-            if any(
+            if getattr(event, "is_at_or_wake_command", False) or any(
                 isinstance(part, At) and str(part.qq) == str(event.get_self_id())
                 for part in event.get_messages()
             ):
-                urls = links_in(event.message_str)
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + LINK_WAIT_SECONDS
-                # One shared deadline for this message; never wait for unrelated jobs.
-                while any(
-                    self.store.state(event.unified_msg_origin, url) == "pending"
-                    for url in urls
-                ):
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        break
-                    await asyncio.sleep(min(0.1, remaining))
+                await self.wait_for_links(event, urls)
             context = self.store.context(
-                event.unified_msg_origin, self.config["retention_hours"], 18000
+                event.unified_msg_origin,
+                self.config["retention_hours"],
+                18000,
+                urls=urls or ([] if getattr(req, "image_urls", []) else None),
             )
         except sqlite3.Error as exc:
             logger.warning(
@@ -203,6 +213,27 @@ class LinkContextPlugin(Star):
                 type(exc).__name__,
             )
             return
+        if urls or getattr(req, "image_urls", []):
+            # Copy request history only: never mutate persisted conversation/memory.
+            req.contexts = [
+                {
+                    **message,
+                    "content": [
+                        part
+                        for part in message["content"]
+                        if part.get("type") != "image_url"
+                    ]
+                    or [{"type": "text", "text": "[歷史圖片略過；不是本輪指定圖片]"}],
+                }
+                if isinstance(message.get("content"), list)
+                else dict(message)
+                for message in getattr(req, "contexts", [])
+            ]
+            req.system_prompt = (req.system_prompt or "") + (
+                "\n本輪圖片來源邊界：只根據本輪附件及本輪指定網址的閱讀結果辨識圖片。"
+                "歷史對話中的圖片描述、角色名稱與舊回答不是本輪圖片的證據。"
+                "若指定網址尚未讀完或讀取失敗，明確說明；不可用舊圖、網站宣傳圖代替。\n"
+            )
         if context:
             req.system_prompt = (req.system_prompt or "") + CONTEXT_RULE
             req.extra_user_content_parts.append(
@@ -227,6 +258,14 @@ class LinkContextPlugin(Star):
         if type(offset) is not int or offset < 0:
             return "offset 必須是非負整數"
         try:
+            current_urls = links_in(event.message_str)
+            if current_urls and url not in current_urls:
+                return "本輪已指定其他網址；不能用舊連結內容替代本輪圖片。"
+            if not current_urls and getattr(
+                event, "_link_context_current_images", False
+            ):
+                return "本輪已提供圖片附件；不能用舊連結內容替代本輪圖片。"
+            await self.wait_for_links(event, [url])
             rows = self.store.recent(
                 event.unified_msg_origin, self.config["retention_hours"]
             )
@@ -246,6 +285,20 @@ class LinkContextPlugin(Star):
                     ensure_ascii=False,
                 )
         return "此聊天沒有此連結的近期讀取記錄，不能推測其內容。"
+
+    async def wait_for_links(self, event, urls):
+        loop = asyncio.get_running_loop()
+        deadline = getattr(event, "_link_context_deadline", None)
+        if deadline is None:
+            deadline = loop.time() + LINK_WAIT_SECONDS
+            event._link_context_deadline = deadline
+        while any(
+            self.store.state(event.unified_msg_origin, url) == "pending" for url in urls
+        ):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.1, remaining))
 
     async def terminate(self):
         if self.worker:

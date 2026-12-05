@@ -54,9 +54,11 @@ class Store:
         self.db.execute("DELETE FROM links WHERE seen<?", (time.time() - hours * 3600,))
         self.db.commit()
 
-    def context(self, scope, hours, budget):
+    def context(self, scope, hours, budget, urls=None):
         entries, used = [], 0
         for url, sender, seen, state, content in self.recent(scope, hours):
+            if urls is not None and url not in urls:
+                continue
             entry = {
                 "url": url,
                 "shared_by": sender,
